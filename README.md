@@ -33,6 +33,11 @@ but still direct from the root, so loading the root's data also loads
 `X`'s data (`importAll=true`); `metaExt` is populated, the recording
 stays `priv`, and a third `--fix` is idempotent.
 
+This minimization compresses the structure: `User` itself does
+`public meta import LibMid`. In the original mathlib4 occurrence the
+`meta` modifier lived deeper in the import graph — see
+[MATHLIB-EVIDENCE.md](MATHLIB-EVIDENCE.md). The mechanism is the same.
+
 ## Reproduce
 
 ```bash
@@ -46,8 +51,9 @@ lake env lean --run PrintExtraUses.lean ShakeBug3.User --filter ShakeBug3.User
 # 1. shake suggests adding `meta import ShakeBug3.Attr` to User.
 lake shake --add-public --keep-implied --keep-prefix --explain
 #   ShakeBug3/User.lean:
-#     add #[meta import ShakeBug3.Attr]
-#   (also suggests removing the now-redundant Lib/Mid imports)
+#     remove #[public meta import ShakeBug3.LibMid]
+#     add #[public import ShakeBug3.LibMid, meta import ShakeBug3.Attr]
+#   (also suggests removing LibMid's now-redundant `import ShakeBug3.Attr`)
 
 lake shake --add-public --keep-implied --keep-prefix --fix --explain
 lake build
@@ -85,20 +91,21 @@ rm -rf .lake/build
 | Module | Source |
 |---|---|
 | `ShakeBug3/Attr.lean` | `register_simp_attr foo_simps` (the macro defines a meta-tagged `ext` via `public meta initialize`) |
-| `ShakeBug3/Lib.lean` | `import ShakeBug3.Attr` (plain — non-public, non-meta) |
-| `ShakeBug3/Mid.lean` | `public meta import ShakeBug3.Lib` |
-| `ShakeBug3/User.lean` | `public import ShakeBug3.Mid` + `@[foo_simps] theorem ...` |
+| `ShakeBug3/LibMid.lean` | `import ShakeBug3.Attr` (plain — non-public, non-meta) |
+| `ShakeBug3/User.lean` | `public meta import ShakeBug3.LibMid` + `@[foo_simps] theorem ...` |
 
-The chain `User → Mid → Lib → Attr` loads `Attr` for IR (so its
+The chain `User → LibMid → Attr` loads `Attr` for IR (so its
 `initialize` runs and `foo_simps` is registered), but does NOT load
-`Attr`'s data — because `needsData` doesn't propagate through the plain
-`import ShakeBug3.Attr` in `Lib`. So `metaExt`'s entries for
-`Attr.ext` are absent in User's compile-time environment, and
-`isMarkedMeta env <Attr.ext>` returns `false`. The recording is
-`metaPriv`.
+`Attr`'s data — because `User`'s `meta import LibMid` propagates
+`needsIRTrans` through `LibMid`'s transitive imports, but `needsData`
+does NOT propagate through the plain `import ShakeBug3.Attr` in
+`LibMid`. So `metaExt`'s entries for `Attr.ext` are absent in User's
+compile-time environment, and `isMarkedMeta env <Attr.ext>` returns
+`false`. The recording is `metaPriv`.
 
 After shake's "fix" adds a direct `meta import ShakeBug3.Attr` to
-User, the import is now from the root. Per `importModulesCore`'s rules
+User (and demotes `User`'s import of `LibMid` from `meta` to plain),
+the `Attr` import is now from the root. Per `importModulesCore`'s rules
 ([`Lean/Environment.lean:2120-2168`](https://github.com/leanprover/lean4/blob/v4.30.0-rc2/src/Lean/Environment.lean#L2120-L2168)),
 the root has `importAll=true`, so the meta import loads `Attr`'s data,
 `metaExt` is populated, `isMarkedMeta` returns `true`, and the
@@ -159,7 +166,7 @@ cache-artifact inspection.
 
 ## Files
 
-- `ShakeBug3/{Attr,Lib,Mid,User}.lean`, `ShakeBug3.lean` — minimization.
+- `ShakeBug3/{Attr,LibMid,User}.lean`, `ShakeBug3.lean` — minimization.
 - `PrintExtraUses.lean` — inspector. Dumps `extraModUse` records
   (always) and `metaExt`-tagged decls (with `--meta`) per imported
   module. Supports `--filter <ModulePrefix>`.

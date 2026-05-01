@@ -1,5 +1,5 @@
 The following changes will be made automatically:
-ShakeBug3/Mid.lean:
+ShakeBug3/LibMid.lean:
 ShakeBug3/Attr.lean:
   note: `public meta import Lean.Meta.Tactic.Simp.Attr` required
     because `initFn✝` refers to `Lean.Meta.registerSimpAttr`
@@ -8,8 +8,8 @@ ShakeBug3/Attr.lean:
 ShakeBug3/User.lean:
   remove #[meta import ShakeBug3.Attr]
   add #[import ShakeBug3.Attr]
-  note: `public import ShakeBug3.Mid` required
-    because `userSimpThm` refers to `midVal`
+  note: `public import ShakeBug3.LibMid` required
+    because `userSimpThm` refers to `libMidVal`
   note: `import ShakeBug3.Attr` required
     because of additional compile-time dependencies
 ShakeBug3.lean:
