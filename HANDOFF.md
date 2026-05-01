@@ -305,3 +305,171 @@ The user will be drafting the actual issue from this material.
   issue noting that shake's `meta` inference is non-idempotent across
   rebuilds (citing this minimization repo + the `explain*.txt` files in
   `mathlib4`) is reasonable now.
+
+## Status as of 2026-04-30
+
+### Re-confirmed state on this branch
+- Clean rebuild of `ShakeBug3` still records
+  `private regular → ShakeBug3.Attr` in `User.olean`. Shake suggests a
+  plain `public import ShakeBug3.Attr`; project is idempotent under
+  shake. No flip in this minimization.
+- The `.lake/build/lib/lean/ShakeBug3/Macro.olean` file in the build
+  directory is leftover from variant #5 (HANDOFF) — there is no
+  `ShakeBug3/Macro.lean` source file anymore. Will be cleared on next
+  `rm -rf .lake/build`.
+
+### Tried (and failed) "stale-olean" experiment
+The HANDOFF "Next things to try" stale-olean experiment requires
+producing an `Attr.olean` in which `metaExt` does NOT tag `ext`, while
+still letting downstream `User.lean` compile (so its olean records
+`metaPriv`). The natural way to break the meta tag is to drop the
+`meta` modifier from `meta initialize ext` in `Attr.lean`.
+
+I attempted this by manually inlining the body of `register_simp_attr`
+with `public initialize` instead of `public meta initialize`:
+
+```
+public initialize ext : Lean.Meta.SimpExtension ←
+  Lean.Meta.registerSimpAttr `foo_simps "..."
+syntax (name := Lean.Parser.Attr.foo_simps) "foo_simps" ... : attr
+```
+
+`Attr.lean` and `Helper.lean` build, but `User.lean` fails with
+`Unknown attribute [foo_simps]` — confirming HANDOFF #3. Reason:
+without `meta`, the initializer doesn't run at User's compile time, so
+`simpExtensionMapRef` isn't populated and `getAttributeImpl` fails.
+
+This means we **cannot trivially produce a stale-olean** by simple
+source edit. To stage a stale state we need something subtler:
+- A way to keep the simp ext registered (initializer running) at
+  compile time but with `metaExt` empty for `ext`. The mechanisms
+  appear to be inseparable: `meta initialize` triggers BOTH the
+  compile-time runtime side (init) AND `markMeta` (via
+  `meta opaque` → `elabMutualDef` line 1207).
+
+### Followed the elaboration of `meta initialize` end-to-end
+- `meta initialize ext : T ← rhs`
+  → `elabInitialize` (`Lean/Elab/Declaration.lean:341-368`) generates
+  `meta def initFn : IO T := ...` and `@[init initFn] meta opaque ext : T`.
+- `meta opaque` is `defLike` → `elabMutualDef` (`MutualDef.lean:1207`):
+  `| .meta => modifyEnv (markMeta · declId.declName)` — tags `ext` in
+  `metaExt`.
+- `metaExt` is a `TagDeclarationExtension` with default `uniform`
+  export (no `exportEntriesFnEx?`), so the entry is in *all* OLean
+  levels (`exported`, `server`, `private`).
+
+So in normal builds, `Attr.olean` always carries `metaExt[ext] = tagged`
+and any consumer's `isMarkedMeta env ext` returns true. This matches
+what we see in the minimization (`priv` recording) and what we now see
+in mathlib post-`8dcfa7a` (`private regular` per `explain3.txt`).
+
+### Import-level analysis (eliminating hypothesis 2(b) for our case)
+Read `Lean/Environment.lean:2053-2168` (`importModulesCore.go`). Key
+rule comment at 2093:
+> The `meta` flag is special in that it only affects whether IR is
+> needed.
+
+So `meta import` vs plain `import` does **not** change which OLean
+levels of *extension data* are loaded — only IR. Combined with the
+uniform export of `metaExt`, the visibility of `metaExt[ext]` should be
+the same regardless of whether the import chain is `public meta`,
+`public`, or even just `import` (as long as the module is loaded at
+all, which requires `i.isExported || importAll` somewhere up the chain
+— if neither holds, the module isn't loaded and `getModuleIdxFor?`
+returns `none`, in which case `recordExtraModUseFromDecl` simply
+**doesn't record anything**, no flip).
+
+So pure-source level changes ("change Helper to non-public-import
+Attr") cannot reproduce the flip — they either preserve `metaExt`
+visibility or remove the recording entirely. Confirmed: changing
+`Helper` to `import ShakeBug3.Attr` (non-public) yields
+`Unknown attribute [foo_simps]` in User, not a flip.
+
+### Where does this leave us?
+The remaining viable hypotheses for the original mathlib flip are:
+
+1. **Truly stale `Attr.Register.olean` from an older toolchain build**
+   (e.g. fetched via `lake exe cache get` from a CI job that ran
+   before some Lean change made `meta initialize` always tag
+   `metaExt`). Need to check git history of `Lean/Elab/MutualDef.lean`
+   or `Lean/Elab/Declaration.lean` to see whether `meta initialize`
+   used to *not* call `markMeta` via the `meta opaque` path. If yes,
+   timing of toolchain bumps + cache regen on mathlib's CI could
+   explain the user's observation exactly.
+
+2. **Race condition via `asyncMode := .async .mainEnv` on `metaExt`.**
+   The `markMeta env ext` modification is asynchronous on the main
+   env. If the snapshot of the module's extension state used for
+   olean writing is taken before the async modification, the olean
+   would be missing the `metaExt` entry. Untested.
+
+3. **Edge case in `register_simp_attr`'s expansion** (e.g. the `meta`
+   token not propagating through some macro boundary). Walking the
+   actual expansion in this minimization would catch this — running
+   `lake env lean -Dpp.macroStack=true Attr.lean` and looking at
+   `metaExt`'s state of the resulting Attr.olean would tell us
+   immediately. **We have not done this in the new minimization
+   directly** (only inferred from `User`'s recording being `priv`).
+
+### Concrete next steps for a future agent
+
+1. **Verify `metaExt[ext]` is actually written to `ShakeBug3.Attr.olean`
+   in the minimization.** Easiest: extend `PrintExtraUses.lean` to
+   also dump `metaExt`'s entries for each module — i.e. change the
+   loop to print, for each imported module index, the contents of
+   `Lean.metaExt.getModuleEntries env i` (need to import
+   `Lean.Compiler.MetaAttr` and reference the `private` `metaExt`,
+   which is awkward; alternative: add a public helper `getMetaTaggedFor`
+   in a small custom Lean file, or use `isMarkedMeta env (`ShakeBug3.Attr` ++ "ext")`
+   directly in a small executable — easier than dumping olean bytes).
+   Confirm `ext` is tagged. If it is **not** tagged, hypothesis 3 is
+   live and we have repro by accident.
+
+2. **Test hypothesis 1: build Attr.olean using a Lean built from a
+   commit that predates auto-`markMeta` via `meta initialize`**, then
+   build downstream with current toolchain. This requires finding the
+   relevant Lean commit. Plausible candidates: search `git log
+   src/lean/Lean/Elab/MutualDef.lean` and
+   `src/lean/Lean/Elab/Declaration.lean` for changes to the `markMeta`
+   call sites in the v4.30.x window.
+
+3. **Test hypothesis 2: race.** Build the minimization repeatedly with
+   `LEAN_NUM_THREADS=1` vs default vs many threads; vary
+   `MathlibTest`-style parallel jobs in the parent. Inspect
+   `Attr.olean`'s `metaExt` state across many runs.
+
+4. **Inspect mathlib's pre-shake olean cache directly.** The user
+   reports `Attr.Register.olean` was rebuilt at 21:45 between the two
+   shake runs. The pre-21:45 olean would tell us whether the cache had
+   `metaExt[ext]` set. If the user can recover that older olean (e.g.
+   from `lake exe cache get` on a different machine, or from CI logs),
+   running `PrintExtraUses.lean` (extended per step 1) on it directly
+   would settle hypothesis 1.
+
+5. **File the issue regardless.** Even without a deterministic local
+   repro, the failure mode is well-characterized:
+   - `lake shake --add-public --keep-implied --keep-prefix --fix` is
+     not idempotent across rebuilds.
+   - Proximate cause: `Lean/ExtraModUses.lean:115` reads
+     `isMarkedMeta env declName`, whose value depends on whether the
+     producing module's olean has `metaExt` entries — which can be
+     inconsistent across rebuilds (toolchain bumps, cache fetches,
+     async timing).
+   - Repro: any user running `lake shake --fix` twice on a fresh
+     mathlib checkout that fetched some oleans from cache may see the
+     `meta import Mathlib.Tactic.Attr.Register` flip.
+   Reference this directory and the explain*.txt files.
+
+### Files in the repo (current state)
+
+- `ShakeBug3/Attr.lean` — `public meta initialize ext` via
+  `register_simp_attr foo_simps`. Restored to original after
+  experiments.
+- `ShakeBug3/Helper.lean` — `public import ShakeBug3.Attr`,
+  `def helperVal := 17`.
+- `ShakeBug3/User.lean` — `public import ShakeBug3.Helper`,
+  `@[foo_simps] theorem userSimpThm : helperVal = 17 := rfl`.
+- `PrintExtraUses.lean` — recording inspector. **TODO: extend to also
+  dump metaExt state per module (see step 1 above).**
+- `lakefile.toml`, `lean-toolchain` — vanilla, single library, no deps
+  besides Lean toolchain.
