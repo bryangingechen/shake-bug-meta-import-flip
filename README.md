@@ -49,13 +49,12 @@ lake env lean --run PrintExtraUses.lean ShakeBug3.User --filter ShakeBug3.User
 #     ...
 
 # 1. shake suggests adding `meta import ShakeBug3.Attr` to User.
-lake shake --add-public --keep-implied --keep-prefix --explain
+lake shake --add-public --keep-implied --keep-prefix --explain --fix
 #   ShakeBug3/User.lean:
 #     remove #[public meta import ShakeBug3.LibMid]
 #     add #[public import ShakeBug3.LibMid, meta import ShakeBug3.Attr]
 #   (also suggests removing LibMid's now-redundant `import ShakeBug3.Attr`)
 
-lake shake --add-public --keep-implied --keep-prefix --fix --explain
 lake build
 
 # 2. The recording has FLIPPED: now `private regular → ShakeBug3.Attr`.
@@ -63,16 +62,15 @@ lake env lean --run PrintExtraUses.lean ShakeBug3.User --filter ShakeBug3.User
 #     private regular → ShakeBug3.Attr
 
 # 3. shake now wants to UNDO the meta keyword it just added.
-lake shake --add-public --keep-implied --keep-prefix --explain
+lake shake --add-public --keep-implied --keep-prefix --explain --fix
 #   ShakeBug3/User.lean:
 #     remove #[meta import ShakeBug3.Attr]
 #     add #[import ShakeBug3.Attr]
 
-lake shake --add-public --keep-implied --keep-prefix --fix --explain
 lake build
 
 # 4. Idempotent now (no add/remove).
-lake shake --add-public --keep-implied --keep-prefix --explain
+lake shake --add-public --keep-implied --keep-prefix --explain --fix
 ```
 
 Saved expected outputs: [`explain0.txt`](explain0.txt) (initial),
