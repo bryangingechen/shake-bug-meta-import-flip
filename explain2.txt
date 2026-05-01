@@ -1,0 +1,16 @@
+The following changes will be made automatically:
+ShakeBug3/Mid.lean:
+ShakeBug3/Attr.lean:
+  note: `public meta import Lean.Meta.Tactic.Simp.Attr` required
+    because `initFn✝` refers to `Lean.Meta.registerSimpAttr`
+  note: `public import Lean.Meta.Tactic.Simp.RegisterCommand` required
+    because of additional compile-time dependencies
+ShakeBug3/User.lean:
+  remove #[meta import ShakeBug3.Attr]
+  add #[import ShakeBug3.Attr]
+  note: `public import ShakeBug3.Mid` required
+    because `userSimpThm` refers to `midVal`
+  note: `import ShakeBug3.Attr` required
+    because of additional compile-time dependencies
+ShakeBug3.lean:
+Successfully applied 1 suggestions.

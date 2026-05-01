@@ -1,0 +1,16 @@
+ShakeBug3/Attr.lean:
+  note: `public meta import Lean.Meta.Tactic.Simp.Attr` required
+    because `initFn✝` refers to `Lean.Meta.registerSimpAttr`
+  note: `public import Lean.Meta.Tactic.Simp.RegisterCommand` required
+    because of additional compile-time dependencies
+ShakeBug3/Lib.lean:
+  remove #[import ShakeBug3.Attr]
+ShakeBug3/Mid.lean:
+  remove #[public meta import ShakeBug3.Lib]
+ShakeBug3/User.lean:
+  add #[meta import ShakeBug3.Attr]
+  note: `public import ShakeBug3.Mid` required
+    because `userSimpThm` refers to `midVal`
+  note: `meta import ShakeBug3.Attr` required
+    because of additional compile-time dependencies
+ShakeBug3.lean:

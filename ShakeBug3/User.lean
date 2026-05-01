@@ -1,12 +1,14 @@
 module
 
-public import ShakeBug3.Helper
+public import ShakeBug3.Mid
 
-/-! Uses `@[foo_simps]`. `Attr` is reached only transitively via `Helper`. -/
+/-! Uses `@[foo_simps]`. `Attr` is loaded only via IR (transitively
+via `Mid` → `Lib` → `Attr`); its data — including the `metaExt`
+entries — is NOT loaded for this compilation. -/
 
 @[expose] public section
 
 @[foo_simps]
-theorem userSimpThm : helperVal = 17 := rfl
+theorem userSimpThm : midVal = 17 := rfl
 
 end

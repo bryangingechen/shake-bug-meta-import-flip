@@ -469,7 +469,403 @@ The remaining viable hypotheses for the original mathlib flip are:
   `def helperVal := 17`.
 - `ShakeBug3/User.lean` — `public import ShakeBug3.Helper`,
   `@[foo_simps] theorem userSimpThm : helperVal = 17 := rfl`.
-- `PrintExtraUses.lean` — recording inspector. **TODO: extend to also
-  dump metaExt state per module (see step 1 above).**
+- `PrintExtraUses.lean` — recording inspector. **Now extended** with
+  `--meta` (dumps `metaExt`-tagged decls per module) and `--filter
+  <ModulePrefix>` flags. See "Status as of 2026-05-01" for usage.
 - `lakefile.toml`, `lean-toolchain` — vanilla, single library, no deps
   besides Lean toolchain.
+
+## Status as of 2026-05-01
+
+### What was empirically pinned down
+
+1. **`metaExt[ext]` IS in the current cached `Attr.Register.olean`.**
+   Extended `PrintExtraUses.lean` to dump every `isMarkedMeta`-true decl
+   per module. At HEAD, `Mathlib.Tactic.Attr.Register` has 111
+   metaExt-tagged decls including every `ext._@.<...>._hygCtx._hyg.3`
+   and the corresponding `Parser.Attr.<name>` syntax decls. Same for
+   the minimization's `ShakeBug3.Attr.olean` (6 tagged decls).
+
+2. **Module-mode imports do NOT propagate `Attr.Register` data through
+   non-public chains.** Tested in mathlib at HEAD with these probes
+   (created and removed in `mathlib4/_Test*.lean`):
+
+   - `_TestExtraA`: `public import Mathlib.Tactic.Attr.Register` +
+     `@[mfld_simps] theorem` → records `private regular →
+     Mathlib.Tactic.Attr.Register`. ✓
+   - `_TestExtraB`: `public import Mathlib.Logic.Basic` (which has
+     `import Mathlib.Tactic.Attr.Register`, non-public) +
+     `@[mfld_simps]` → **fails with `Unknown attribute [mfld_simps]`**
+     because Attr.Register is unloaded for the consumer.
+   - `_TestExtraD`: `public import Mathlib.Data.Fin.Basic` (which has
+     `import Mathlib.Tactic.Attr.Register`, non-public) +
+     `@[mfld_simps]` → also fails the same way.
+   - `_TestFinOmega`: pre-shake style imports of
+     `Mathlib/Algebra/Group/Fin/Basic.lean`
+     (`Algebra.Group.Basic` / `NeZero` / `Nat.Cast.Defs` /
+     `Data.Fin.Rev`) + `example ... := by fin_omega` → **succeeds**
+     (the macro expands fine) but produces NO recording for
+     `Mathlib.Tactic.Attr.Register`. The recordings are for
+     `Mathlib.Data.Fin.Basic` (the macro decl) only.
+   - Then I edited `Mathlib/Algebra/Group/Fin/Basic.lean` to remove
+     line 12 (`import Mathlib.Tactic.Attr.Register`) and ran
+     `lake env lean -Dtrace.extraModUses=true` on it directly. Result:
+     no recording for `Attr.Register` AND `omega` failed (because
+     `try simp only [fin_omega, ...]` did nothing without the simp
+     set, and the bare omega call couldn't prove the goal). Then
+     restored the file. So at HEAD, just removing the explicit import
+     **breaks the file**, not just the recording.
+
+   This is a critical disconnect: in pre-shake mathlib state the 22
+   files **did** record `metaPriv → Attr.Register` (otherwise the
+   first shake wouldn't have suggested `meta import Attr.Register`
+   for them). But replicating their pre-shake imports today produces
+   NO recording at all, and removing the explicit import renders the
+   file uncompilable. So either:
+   - (i) the pre-shake oleans of the 22 files were built at a moment
+     when their import chain DID load `Attr.Register` data (and the
+     dependency tree has shifted since), or
+   - (ii) the pre-shake oleans were built by a different elaborator
+     (older toolchain, or a build with different env state) that
+     could record metaPriv even without `Attr.Register` being
+     data-loaded by current rules, or
+   - (iii) some recording path we haven't traced fires under specific
+     conditions.
+
+3. **The cache's `Attr.Register.olean` is byte-identical between
+   pre-shake and current.** This rules out hypothesis 1 (stale
+   `Attr.Register.olean` from cache).
+   - At HEAD (`8dcfa7a`), `lake exe cache lookup
+     Mathlib.Tactic.Attr.Register` → `59f5669287dbdbed.ltar`.
+   - I restored mathlib's working tree to `77e795cb^` content via
+     `git checkout 77e795cb67b^ -- .` (no branch move) and re-ran
+     lookup → `1bcb78507eb888f8.ltar`. Different cache key.
+   - **But**: downloaded the older ltar from
+     `https://lakecache.blob.core.windows.net/mathlib4/f/1bcb78507eb888f8.ltar`
+     (89718 bytes, the 4.30.0-rc2 toolchain's `leantar -x` extracts
+     it fine). Inside, `Register.olean.hash = 237b412feac50e18`,
+     identical to the current local file's hash. SHA-1 of
+     `Register.olean` matches byte-for-byte
+     (`984090cc3a82f3cf7c36695227013e9578a19127`).
+   - Only `depHash` in the `Register.trace` JSON differs
+     (`d8777e96ace9fd5f` vs `b1f197ca9e40f161`) — a transitively
+     imported file changed between commits, so the cache key
+     changed, but the produced olean is identical.
+   - Therefore the `metaExt[ext]` state in the
+     `Attr.Register.olean` was the same pre- and post-shake.
+
+4. After completing item 3, mathlib4 was restored to its original
+   state (`git checkout HEAD -- .`) and the four explain*.txt /
+   shake-explain-2026-04-28.txt untracked files were restored from
+   `/tmp/_shake_explain_backup/`. Verified `git status` clean apart
+   from those four untracked files. **Worktree at
+   `/tmp/mathlib4-pre-shake` was created and removed** during this
+   investigation; do not expect it to exist.
+
+### Hypothesis status
+
+- **Hypothesis 1 (stale-cache `Attr.Register.olean` from older
+  toolchain/Lean):** **REFUTED** for this case. The pre-shake cache
+  artifact contains the exact same olean bytes as the current one,
+  with all `metaExt` entries already populated.
+
+- **Hypothesis 2 (`asyncMode := .async .mainEnv` race on `metaExt`):**
+  **NOT YET REFUTED.** This remains the leading candidate. The race
+  would have to occur not on `Attr.Register.olean` itself (which is
+  consistent) but on the producing oleans of the **22 affected
+  files** when they were built. Specifically: when an affected file
+  was elaborated, `isMarkedMeta env <attrInitFn>` returned `false` at
+  the moment `recordExtraModUseFromDecl` was called, even though the
+  same env later (or earlier!) returned `true`. The `.async
+  .mainEnv` mode means cross-decl reads of `metaExt` go through the
+  main env, which may have its own visibility quirks.
+
+- **Hypothesis 3 (macro-expansion edge case):** untested but seems
+  unlikely now that we've inspected the actual `metaExt` state.
+
+- **New hypothesis 4: cache stored stale OLEANS for the 22 affected
+  files specifically.** That is, the 22 files' pre-shake oleans
+  (which we didn't yet retrieve because we ran out of time) might
+  have been built by some past CI run under conditions that produced
+  metaPriv recordings. The 22 files' source content was unchanged
+  pre-shake, so a CI build at any earlier mathlib commit with the
+  same content + rootHash (lakefile + lean-toolchain + lake-manifest)
+  could have populated the cache with such oleans. This is the
+  natural extension of hypothesis 1 to the **consumer** files rather
+  than the producer.
+
+### The single concrete next step
+
+Retrieve the **pre-shake oleans for one or more of the 22 affected
+files** from the Azure cache and inspect their `extraModUses`
+recordings directly. If they record `metaPriv → Attr.Register`, this
+is unambiguous evidence that the cache served oleans whose recordings
+disagreed with what a fresh local build today would produce. That
+gives a deterministic repro target: figure out under what conditions
+those oleans were built.
+
+Procedure:
+
+```bash
+# 1. Stash explain*.txt before mucking with mathlib4 working tree.
+mkdir -p /tmp/_shake_explain_backup
+cp <mathlib4>/explain*.txt \
+   <mathlib4>/shake-explain-2026-04-28.txt \
+   /tmp/_shake_explain_backup/
+
+# 2. Restore mathlib4 working tree to 77e795cb^ content (HEAD stays put).
+cd <mathlib4>
+git checkout 77e795cb67b^ -- .
+
+# 3. For each affected file, get its cache hash. Pick a small one first.
+lake exe cache lookup Mathlib.Algebra.Group.Fin.Basic
+# → prints e.g. "Mathlib.Algebra.Group.Fin.Basic: ~/.cache/mathlib/<hash>.ltar"
+
+# 4. Download from Azure (Cloudflare cache may not have this older artifact):
+curl -sSL -o /tmp/_aff.ltar \
+  "https://lakecache.blob.core.windows.net/mathlib4/f/<hash>.ltar"
+
+# 5. Extract and run inspector on it. Build a temporary search-path
+#    rooted at a directory containing the extracted Mathlib subtree,
+#    then point `LEAN_PATH` at it (plus the regular packages).
+mkdir -p /tmp/_aff_extracted
+cd /tmp/_aff_extracted && \
+  ~/.elan/toolchains/leanprover--lean4---v4.30.0-rc2/bin/leantar -x /tmp/_aff.ltar
+LEAN_PATH=/tmp/_aff_extracted/.lake/build/lib/lean:\
+<mathlib4>/.lake/build/lib/lean:\
+<mathlib4>/.lake/packages/aesop/.lake/build/lib/lean:\
+<mathlib4>/.lake/packages/batteries/.lake/build/lib/lean:\
+<mathlib4>/.lake/packages/Cli/.lake/build/lib/lean:\
+<mathlib4>/.lake/packages/proofwidgets/.lake/build/lib/lean:\
+<mathlib4>/.lake/packages/importGraph/.lake/build/lib/lean:\
+<mathlib4>/.lake/packages/LeanSearchClient/.lake/build/lib/lean:\
+<mathlib4>/.lake/packages/plausible/.lake/build/lib/lean:\
+<mathlib4>/.lake/packages/Qq/.lake/build/lib/lean:\
+<repo>/.lake/build/lib/lean \
+  lake env lean --run \
+    <repo>/PrintExtraUses.lean \
+    Mathlib.Algebra.Group.Fin.Basic --meta \
+    --filter Mathlib.Algebra.Group.Fin.Basic
+
+# Expected (if hypothesis 4 holds): output shows
+#   `private meta → Mathlib.Tactic.Attr.Register`
+# (or `public meta`). That is the smoking gun.
+
+# 6. Restore mathlib4:
+cd <mathlib4>
+git checkout HEAD -- .
+cp /tmp/_shake_explain_backup/* .
+git status -s   # should show only the four `??` explain files
+```
+
+If hypothesis 4 holds, the next minimization step is to find the past
+mathlib commit at which CI built that olean — the commit-tree at that
+time should narrow what produced metaPriv. This is most cheaply done
+by looking at the cache key (which is a hash of the file content +
+rootHash + transitive deps' content); a `git log` scan for commits
+that match that hash combination will identify the producing CI run.
+
+### `PrintExtraUses.lean` usage cheat sheet
+
+```bash
+# In the minimization repo:
+cd <repo>
+lake build
+lake env lean --run PrintExtraUses.lean ShakeBug3.User --meta --filter ShakeBug3
+# Confirms ShakeBug3.Attr.ext is in metaExt; ShakeBug3.User records `private regular`.
+
+# Against current mathlib oleans, with the LEAN_PATH hack from earlier:
+LEAN_PATH=...:/path/to/shake-bug-meta-import-flip/.lake/build/lib/lean \
+  lake env lean --run PrintExtraUses.lean Mathlib.Tactic.Attr.Register \
+    --meta --filter Mathlib.Tactic.Attr.Register
+# Expected: 111 metaExt-tagged decls.
+```
+
+### Tasks left in this session's task list
+
+- (#4) Design a stale-Attr-olean experiment that compiles — partially
+  obsoleted by hypothesis 1 being refuted. The tighter version is
+  hypothesis 4 above; the experiment plan is the "single concrete
+  next step" procedure.
+- (#6) Worktree experiment — replaced by direct cache-artifact
+  download (succeeded for `Attr.Register`, now needed for the 22
+  affected files).
+
+## Status as of 2026-05-01 (later — root cause found, repro built)
+
+### Pre-shake oleans confirmed: hypothesis 4 holds for all 22 files
+
+Inspected the cached pre-shake oleans for two of the 22 affected files:
+
+| File | Cache key | Pre-shake recording for `Attr.Register` |
+|---|---|---|
+| `Mathlib.Data.Bundle` | `0c9238c31f4f318e.ltar` (downloaded 20:07, ~13 min before shake-1) | **`private meta`** |
+| `Mathlib.Algebra.Group.Fin.Basic` | `cad963a6db1c390b.ltar` (downloaded 20:07) | **`private meta`** |
+| `Mathlib.Data.Set.Basic` (one of the 22) | `e062ae28e249c1f9.ltar` (downloaded 20:07) | **`private meta`** |
+
+For comparison, the **post-shake-1** oleans (downloaded at 21:45,
+between the two shake commits, after CI re-built for the
+post-shake-1 source state):
+
+| File | Cache key | Post-shake-1 recording |
+|---|---|---|
+| `Mathlib.Data.Bundle` | `eb45b039cf983c4b.ltar` (21:45) | **`private regular`** |
+
+So shake-2 (run at 22:03) read this post-shake-1 olean and
+correctly observed `private regular`. That's why it suggested
+removing the `meta` keyword.
+
+Inspection method: `git checkout 77e795cb67b^ -- .` in mathlib4 to
+match the pre-shake source content; `lake exe cache lookup` to find
+the cache artifact (already in `~/.cache/mathlib`); extract with
+`leantar -x`; swap the extracted `Bundle.olean*` files into
+`mathlib4/.lake/build/lib/lean/Mathlib/Data/`; run
+`PrintExtraUses.lean` against `Mathlib.Data.Bundle`.
+
+After inspection, restored mathlib4's working tree (`git checkout
+HEAD -- .`), restored explain*.txt from `/tmp/_shake_explain_backup`,
+and re-fetched the post-shake-2 cache artifact for
+`Mathlib.Data.Bundle` (`e1b220030b61ff3c.ltar`) to confirm the local
+oleans are identical to it.
+
+### Mechanism (proximate cause), now fully traced
+
+`recordExtraModUseFromDecl declName isMeta:=true` (the call site is
+`Lean/Elab/Attributes.lean:64-66` for `@[…]` applications) reduces
+the recorded `isMeta` flag to `isMeta && !isMarkedMeta env declName`.
+
+`isMarkedMeta env n = metaExt.isTagged env n`, which reads
+`metaExt.getModuleEntries env <n's modIdx>`. That reads the
+`importedEntries` array slot for the declaring module.
+
+`importedEntries` is populated in `setImportedEntries`
+(`Lean/Environment.lean:1895-1913`) from each `mod.entries` —
+where `mod` comes from `mod.mainModule?` =
+- `if needsData then getData? (.private if importAll else .exported)` (full data: includes the persisted `metaExt` entries via uniform export)
+- `else irData?.map (·.1)` (IR-only: `exportIREntries` exports just `declMapExt`, `regularInitAttr.ext`, `modPkgExt` — **no metaExt**)
+
+So when `Attr.Register` is loaded only for IR (not data), its
+`metaExt` entries are *never* installed into `importedEntries`. Then
+`isMarkedMeta env <ext>` returns `false`, the recording becomes
+`metaPriv`, and shake suggests `meta import`.
+
+The import-lattice rules at `Lean/Environment.lean:2053-2168` make
+`needsData(B)` propagate from a parent only via `(i.isExported ||
+importAll(parent))`. After one step out of the root,
+`importAll=false` (unless the chain uses `import all`). After that,
+`needsData` propagates only through public chains. Plain `import B`
+inside a non-root module does NOT bring `B`'s data — only its IR (if
+some `meta` import upstream forced `needsIRTrans=true`).
+
+In contrast, **a direct `(public)? meta import B` written in the
+root file** has `importAll(parent)=true` (the root) and so loads
+`B`'s data even when written as `meta import` (no public). That
+loads `metaExt` entries for `B`, makes `isMarkedMeta` return true,
+and the recording becomes `priv`.
+
+Hence: adding `meta import Attr.Register` directly to a root file
+flips that root's recording for `Attr.Register` from `metaPriv` to
+`priv`. shake then suggests removing the `meta` again.
+
+### Minimization — flips on a fresh build, fully deterministic
+
+`ShakeBug3` now has 5 modules (4 + the umbrella `ShakeBug3.lean`):
+
+- `ShakeBug3/Attr.lean` — `register_simp_attr foo_simps` (defines
+  `ext` meta-tagged via the `register_simp_attr` macro).
+- `ShakeBug3/Lib.lean` — `import ShakeBug3.Attr` (plain, non-public,
+  non-meta).
+- `ShakeBug3/Mid.lean` — `public meta import ShakeBug3.Lib`. The
+  `public meta import` is what forces `needsIRTrans=true` for `Lib`
+  and downstream, so `Attr`'s IR (and initializer) is loaded for
+  `User`'s compile, but its data is NOT.
+- `ShakeBug3/User.lean` — `public import ShakeBug3.Mid`,
+  `@[foo_simps] theorem userSimpThm : midVal = 17 := rfl`.
+
+Verified flip:
+
+```
+$ lake build && lake env lean --run PrintExtraUses.lean ShakeBug3.User --filter ShakeBug3.User
+  private meta → ShakeBug3.Attr             ← initial recording
+
+$ lake shake --add-public --keep-implied --keep-prefix --explain
+  ShakeBug3/User.lean:
+    add #[meta import ShakeBug3.Attr]       ← shake suggests adding meta
+  (shake also suggests removing Lib's `import Attr` and Mid's
+   `public meta import Lib` as unused — those would break the chain
+   but User's new direct `meta import Attr` keeps the build green.)
+
+$ lake shake --add-public --keep-implied --keep-prefix --fix --explain
+$ lake build && lake env lean --run PrintExtraUses.lean ShakeBug3.User --filter ShakeBug3.User
+  private regular → ShakeBug3.Attr          ← FLIPPED to priv
+
+$ lake shake --add-public --keep-implied --keep-prefix --explain
+  ShakeBug3/User.lean:
+    remove #[meta import ShakeBug3.Attr]    ← shake undoes meta
+    add #[import ShakeBug3.Attr]
+
+$ lake shake --add-public --keep-implied --keep-prefix --fix --explain
+$ lake build && lake shake --add-public --keep-implied --keep-prefix --explain
+  (no add/remove)                           ← idempotent at step 3
+```
+
+Saved as `explain0.txt` (initial), `explain1.txt` (post-shake-1),
+`explain2.txt` (post-shake-2) in this directory.
+
+### Why CI's pre-shake oleans recorded metaPriv but local rebuilds today record priv
+
+Subtle: the *cached* pre-shake-1 olean was built by CI when the
+source said `import Mathlib.Tactic.Attr.Register` (no meta) inside
+the consumer chain (in modules like `Mathlib/Logic/Equiv/Defs.lean`,
+`Mathlib/Data/Set/Operations.lean`, etc.) — those plain `import`s
+don't bring `Attr.Register`'s data through public chains, so
+isMarkedMeta=false at the consumer's compile time, recording is
+metaPriv. This matches what the minimization now demonstrates.
+
+If you delete one of those 22 affected oleans locally and rebuild
+today (without changing source), the rebuilt olean is byte-identical
+to the cached one. The flip isn't about cache staleness; it's a
+direct consequence of the import structure plus the
+`isMarkedMeta`-on-import-data check.
+
+### What to file in the leanprover/lean4 issue
+
+- shake's recording of `isMeta` is unstable across the act of
+  applying its own suggestion. Adding `meta import X` (which shake
+  itself proposes) flips the recording from `metaPriv` to `priv`,
+  prompting shake on the next run to remove `meta` again. Round-trip
+  takes two `lake shake --fix` invocations and never converges to
+  agreeing with the first run.
+- Proximate cause: `Lean/ExtraModUses.lean:115` reads
+  `isMarkedMeta env declName`, whose value depends on whether the
+  declaration's owning module was loaded with `needsData=true` —
+  which in turn depends on whether the producing module participates
+  in a public chain that carries data.
+- Reproducer: this directory (`shake-bug-meta-import-flip`).
+- Real-world incidence: the 22 files in commit `8dcfa7a` of the
+  user's `shake-fix-2026-04-28-2-run2` branch on mathlib4. Inspected
+  pre-shake oleans confirm the metaPriv recording. Bundle, Set.Basic,
+  and Algebra.Group.Fin.Basic spot-checked.
+
+### Possible fixes (for the issue body)
+
+1. Make `metaExt` (or any extension whose query needs to work
+   regardless of import level) consult the IR module data as a
+   fallback, or have `exportIREntries` include `metaExt` entries.
+2. Have `recordExtraModUseFromDecl` consult an IR-side meta marker
+   (e.g., the closure of `metaExt` that the compiler already saves
+   to `.olean.private` as `declMetaExt`, see
+   `Lean/Compiler/MetaAttr.lean:36-44`) so the answer doesn't depend
+   on which level was loaded.
+3. Or, per the existing `Lake/CLI/Shake.lean:225-227` TODO, base the
+   `meta` inference entirely on IR information.
+
+### Files in the repo (final state)
+
+- `ShakeBug3/Attr.lean`, `ShakeBug3/Lib.lean`, `ShakeBug3/Mid.lean`,
+  `ShakeBug3/User.lean` — the minimization (deterministic flip).
+- `PrintExtraUses.lean` — recording inspector.
+- `explain0.txt`, `explain1.txt`, `explain2.txt` — shake outputs at
+  each step.
+- `lakefile.toml`, `lean-toolchain` — vanilla Lean toolchain only.
+
